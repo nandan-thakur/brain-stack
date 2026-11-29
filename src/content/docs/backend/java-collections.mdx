@@ -1,0 +1,84 @@
+---
+title: Java collections
+sidebar:
+  order: 2
+---
+import Mermaid from '../../../components/Mermaid.astro';
+
+Collections questions look basic but interviewers use them to check whether you know what happens inside the data structures you use every day. HashMap internals, the equals-hashCode contract and concurrent collections come up in almost every senior loop.
+
+## Core ideas
+
+1. HashMap is a bucket table: hash, index, chain - with tree bins as the Java 8 safety net.
+2. equals and hashCode are a contract: break one and the map silently loses your entries.
+3. ConcurrentHashMap gives atomic compound operations; single calls are not enough for check-then-act.
+4. Fail-fast is a best-effort tripwire, not a guarantee; concurrent collections use snapshots instead.
+5. Pick the structure by workload: reads, writes, ordering, memory - in that order.
+
+<Mermaid code={`flowchart TD
+    K["key.hashCode()"] --> S["spread: h ^ (h >>> 16)"]
+    S --> I["index = hash & (n - 1)"]
+    I --> B{"bucket"}
+    B -->|empty| N["new node"]
+    B -->|"chain < 8"| L["linked list"]
+    B -->|"chain >= 8, table >= 64"| T["red-black tree"]`} />
+
+## Q&A
+
+### How does HashMap work internally: hashing, bucket spread, treeification at threshold 8, and why the default load factor is 0.75?
+
+A HashMap hashes the key, spreads the bits, and indexes into a power-of-two bucket table. Collisions chain entries in a linked list; once a bucket hits 8 entries and the table is big enough, the chain converts to a red-black tree. The 0.75 load factor is the space-versus-collisions sweet spot - resize doubles the table and rehashes everything.
+
+### Why must hashCode and equals stay consistent, and what exactly breaks when you mutate a key after inserting it?
+
+The contract says equal objects must have equal hashCodes. If you mutate a key after inserting it, its hash changes and the entry now sits in the wrong bucket: get and contains look in the new bucket and never find it. The entry is not removed either, so the map also leaks.
+
+### How did HashMap change in Java 8 with tree bins, and which attack does that change mitigate?
+
+Java 8 replaced plain collision chains with tree bins: a bucket with 8+ entries becomes a red-black tree, taking worst-case lookup from O(n) to O(log n). This specifically mitigates hash-collision denial-of-service, where an attacker crafts keys that all land in one bucket to degrade your map.
+
+### How does ConcurrentHashMap achieve thread safety in Java 8+ compared to the old segment locking, and why is its size() only an approximation?
+
+Java 8 dropped segment locking. Empty bins are claimed with a CAS; updates to an occupied bin synchronize only on that bin's head node, and reads are lock-free. size() sums a base counter plus contention cells, so under concurrent writes it is an estimate, not an exact count.
+
+### Why is ConcurrentHashMap alone not enough for compound check-then-act operations, and how do computeIfAbsent and merge fix that?
+
+containsKey followed by put is two separate atomic operations - another thread can slip in between. computeIfAbsent and merge do the check and the insert as one atomic step under the bin's lock, which is exactly the fix for check-then-act races.
+
+### Fail-fast vs fail-safe iterators: how is ConcurrentModificationException detected, and why is it only a best-effort guarantee?
+
+Fail-fast iterators record an expectedModCount; any structural change outside the iterator bumps the real count and the next() call throws ConcurrentModificationException. It is best effort because an unsynchronized change might be seen late or never. Fail-safe iterators like CopyOnWriteArrayList iterate a snapshot and never throw.
+
+### Comparable vs Comparator: how do you design ordering for a domain object that needs several different sort orders?
+
+Comparable is the type's natural order, written once inside the class. Comparator is an external strategy, so you can have many. For a domain object with several sort orders: keep compareTo for the natural one, expose the others as static Comparator constants or Comparator.comparing chains.
+
+### Why is ArrayDeque almost always better than LinkedList, and when, if ever, is LinkedList the right choice?
+
+ArrayDeque is a circular array: cache-friendly, no per-element node allocation. LinkedList allocates a node per element and pointer-chases on every access, which is slow and GC-heavy. LinkedList wins only when you already hold a ListIterator and insert or remove in the middle constantly - which almost never happens.
+
+### How do TreeMap and TreeSet maintain order, and what is the cost compared to a HashMap lookup?
+
+TreeMap is a red-black tree that keeps keys sorted, so get and put cost O(log n) instead of a HashMap's O(1). You also pay comparison cost on every operation and lose cache locality. You accept that when you need range queries or sorted iteration.
+
+### Build an LRU cache in core Java using LinkedHashMap. What are its concurrency limits, and how would you remove them?
+
+Use LinkedHashMap with accessOrder=true and override removeEldestEntry to evict past capacity - that is an LRU in a few lines. Its limit is concurrency: reads mutate the list order, so even gets are writes, and nothing is thread-safe. For concurrent code use Caffeine or wrap it in a lock.
+
+### What are CopyOnWriteArrayList's trade-offs, and which workload makes it the right choice?
+
+Every write copies the entire backing array, so writes are expensive but reads are free, unsynchronized and iterate a stable snapshot. It is the right structure for read-heavy, rarely-written collections like listener lists or feature flags - and a terrible one for anything written often.
+
+### Why does the equals and hashCode contract matter so much when records or Lombok-generated classes are used as map keys?
+
+Records and Lombok generate equals and hashCode from all components. If one component is mutable and you change it while the object is a map key, you hit the same lost-entry bug as mutating any key. And because value equality replaces entries, two objects you think of as different collapse into one key. Keys should be deeply immutable.
+
+## Scenario drills
+
+### Production logs show occasional ConcurrentModificationException, once or twice a day. What do you do?
+
+Find the shared collection first - grep the stack trace for the owning class. The fix is rarely 'synchronize everything': either confine the collection to one thread, switch to a concurrent structure, or iterate a snapshot copy. Then ask why two threads shared it at all; that is usually the real design bug.
+
+### Your in-memory cache map grows until the service runs out of heap.
+
+A plain HashMap is not a cache - it has no eviction. Add a size bound with a LinkedHashMap LRU, or use a real cache library with size or TTL eviction. Verify with a heap dump which entries dominate, and confirm the key space really is bounded in practice.

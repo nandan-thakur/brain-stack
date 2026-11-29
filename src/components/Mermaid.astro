@@ -1,0 +1,21 @@
+---
+interface Props { code: string }
+const { code } = Astro.props;
+---
+<pre class="mermaid" set:html={code}></pre>
+<script>
+  import mermaid from 'mermaid';
+  mermaid.initialize({
+    startOnLoad: false,
+    theme: 'neutral',
+    flowchart: { curve: 'basis', htmlLabels: true },
+    securityLevel: 'loose',
+    fontFamily: 'inherit',
+  });
+  async function renderMermaid() {
+    const els = document.querySelectorAll('pre.mermaid:not([data-processed])');
+    if (els.length) await mermaid.run({ nodes: els });
+  }
+  renderMermaid();
+  document.addEventListener('astro:page-load', renderMermaid);
+</script>

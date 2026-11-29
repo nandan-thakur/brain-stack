@@ -1,0 +1,65 @@
+@import '@fontsource-variable/inter';
+
+:root {
+  --sl-font: 'Inter Variable', 'Inter', system-ui, sans-serif;
+  --sl-color-accent: #5b5bd6;
+  --sl-color-accent-high: #4343b8;
+  --sl-text-body: 1.0625rem;
+}
+:root[data-theme='dark'] {
+  --sl-color-accent: #8f8ff0;
+  --sl-color-accent-high: #b3b3f5;
+}
+
+html { scroll-behavior: smooth; scroll-padding-top: 5rem; }
+
+.sl-markdown-content {
+  line-height: 1.75;
+}
+
+.sl-markdown-content h2 {
+  margin-top: 2.75rem;
+  font-size: 1.55rem;
+}
+.sl-markdown-content h3 {
+  margin-top: 2rem;
+  font-size: 1.2rem;
+}
+
+/* Q&A blocks read like friendly cards */
+.sl-markdown-content blockquote {
+  border-radius: 0.6rem;
+  background: var(--sl-color-accent-low);
+  border-inline-start-color: var(--sl-color-accent);
+}
+
+/* Bigger touch targets in the sidebar for phone use */
+.sidebar-content a, .sidebar-content summary {
+  padding-block: 0.55rem;
+  font-size: 1rem;
+}
+
+/* Mermaid diagrams get a calm card */
+pre.mermaid {
+  display: flex;
+  justify-content: center;
+  background: var(--sl-color-bg-nav);
+  border: 1px solid var(--sl-color-hairline);
+  border-radius: 0.75rem;
+  padding: 1.25rem;
+  overflow-x: auto;
+}
+
+/* Code blocks: slightly larger text, rounded */
+.expressive-code {
+  font-size: 0.95rem;
+}
+.expressive-code .frame {
+  border-radius: 0.6rem;
+}
+
+/* Answer lead-in label */
+.answer-label {
+  font-weight: 600;
+  color: var(--sl-color-accent-high);
+}

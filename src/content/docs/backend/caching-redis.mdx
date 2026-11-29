@@ -1,0 +1,71 @@
+---
+title: Caching and Redis
+sidebar:
+  order: 6
+---
+import Mermaid from '../../../components/Mermaid.astro';
+
+Caching questions separate people who have run a cache in production from people who have only added one. Stampedes, consistency races, hot keys and eviction are the four places caches hurt you, and interviewers dig exactly there.
+
+## Core ideas
+
+1. Cache-aside is the default pattern; read-through and write-behind move work into the cache layer at a price.
+2. A stampede is what happens when a hot key expires: prevent it with coalescing or stale-while-revalidate.
+3. Consistency rule of thumb: write the DB first, then invalidate the cache - and know the small race that remains.
+4. TTL plus an eviction policy is a pair: TTL bounds staleness, eviction protects memory.
+5. Redis is fast because it is single-threaded and in-memory; keep O(N) commands away from it.
+
+<Mermaid code={`flowchart LR
+    C["App"] -->|"1. GET key"| R[(Redis)]
+    R -->|"miss"| C
+    C -->|"2. load"| D[(DB)]
+    C -->|"3. SET key"| R
+    R -->|"hit"| C`} />
+
+## Q&A
+
+### Cache-aside vs read-through vs write-through vs write-behind: what are the trade-offs, and when would you pick each?
+
+Cache-aside: the app checks the cache, and on a miss loads the DB and fills the cache - simple, and only requested data is cached, but the first hit pays a load. Read-through and write-through put that logic inside the cache layer, simplifying the app but coupling you to it. Write-behind buffers writes to the DB: fastest, but you can lose buffered data on a crash.
+
+### What is a cache stampede (thundering herd), and how do you prevent it: mutex, request coalescing, stale-while-revalidate?
+
+A stampede is a hot key expiring under load: hundreds of requests miss at once and all hit the database together. Prevent it with a per-key mutex or request coalescing so only one request rebuilds, or with stale-while-revalidate, which serves the old value while one worker refreshes in the background.
+
+### How do you keep a cache and the database consistent? Why is "update the DB, then invalidate the cache" preferred, and which race does it still leave open?
+
+Update the database first, then invalidate the cache. If you invalidated first, a concurrent reader could reload the old value and re-cache it after your write. The remaining race is a reader that loaded the old value just before your write and caches it after your invalidation - small, and bounded further with a short TTL.
+
+### How do you choose TTLs and eviction policies, LRU vs LFU, and what does Redis actually do when it hits maxmemory?
+
+TTL bounds how stale data can get; pick it from how fast the source changes and how wrong 'wrong' can be. Eviction protects memory: LRU discards what was not used recently, LFU what is not used often - LFU survives one-off scans better. At maxmemory Redis evicts per the policy, or rejects writes if it is set to noeviction, which turns into errors.
+
+### What are hot keys and big keys in Redis, how do you detect them, and how do you fix them?
+
+A hot key gets a huge share of traffic and overloads one shard - detect via monitoring or OBJECT FREQ, fix with key replication or local caching. A big key holds megabytes and is slow to read, delete or migrate - find them with MEMORY USAGE or --bigkeys, and fix by splitting into smaller keys or compressing.
+
+### Beyond strings: when do you reach for sorted sets, streams, or HyperLogLog in Redis?
+
+Sorted sets when you need ranking - leaderboards, rate limiters, time-ordered feeds. Streams when you need an append-only log with consumer groups, a lightweight Kafka. HyperLogLog when you need approximate unique counts in kilobytes - daily uniques, cardinality dashboards. Using strings for these means reimplementing the structure badly.
+
+### How do Redis persistence options, RDB vs AOF, trade off durability against performance?
+
+RDB snapshots the dataset on a schedule: compact and fast to load, but you lose everything since the last snapshot. AOF appends every write: far better durability, larger files and slower restarts, usually run with per-second fsync as a compromise. Production often runs both - AOF for durability, RDB for fast recovery and backups.
+
+### Redis is single-threaded for commands. Why is it still so fast, and which commands can block it?
+
+One thread executes commands, so there is no locking and everything is in memory - that is why it is fast. But a single O(N) command blocks everyone: KEYS, SMEMBERS on a huge set, deleting a big key in one shot. Use SCAN instead of KEYS, UNLINK instead of DEL, and keep data structures small.
+
+### Your cache hit ratio drops from 95 percent to 40 percent overnight with no deploy. What do you check first?
+
+Suspect eviction first: traffic grew or a big tenant arrived, maxmemory filled, and keys are being evicted - check evicted_keys. Then check what changed around the data: a TTL that expired a large warm set, a key-naming change from a config rollout, or a traffic shift that made your cached keys less relevant.
+
+## Scenario drills
+
+### A flash sale starts and your product cache collapses under load. Talk through it.
+
+The risk is a stampede on hot product keys as they expire. Pre-warm the cache before the sale, use request coalescing or stale-while-revalidate so one miss rebuilds while others serve stale, and replicate the hottest keys. Mention observing hit ratio and evicted_keys during the event.
+
+### Users report seeing stale profile data minutes after updating it.
+
+The invalidation path is broken or the TTL is too long. Trace the write path: does the update actually invalidate or rewrite the cache key, and is there a replica lag letting reads reload old data after invalidation. Fix the write-through or invalidation on the update path, and bound the damage with a shorter TTL.

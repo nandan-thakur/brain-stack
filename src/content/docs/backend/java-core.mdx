@@ -1,0 +1,87 @@
+---
+title: Java core
+sidebar:
+  order: 1
+---
+import Mermaid from '../../../components/Mermaid.astro';
+
+The JVM is the machine your Java code actually runs on. Senior interviews start here because everything else - performance, memory bugs, concurrency - comes back to how the JVM allocates memory, compiles code and schedules threads. If you understand these 13 answers, you can reason about almost any production JVM problem.
+
+## Core ideas
+
+1. Objects live on the heap by default; the stack holds method frames with local primitives and references.
+2. The JIT watches hot code and recompiles it in tiers, from fast-and-light to slow-and-aggressive.
+3. Garbage collectors trade throughput for pause time: G1 is the balanced default, ZGC and Shenandoah chase sub-millisecond pauses.
+4. The Java Memory Model decides what one thread is allowed to see of another thread's writes.
+5. Virtual threads make blocking IO cheap again; they do not make CPU work faster.
+
+<Mermaid code={`flowchart LR
+    A[".java source"] --> B["javac<br/>bytecode"]
+    B --> C["Interpreter<br/>(cold code)"]
+    C --> D["C1 compiler<br/>(warm, quick)"]
+    D --> E["C2 compiler<br/>(hot, aggressive)"]
+    E -. "assumption breaks" .-> C`} />
+
+## Q&A
+
+### How does the JVM allocate memory for objects, and what decides stack vs heap allocation? Where does escape analysis fit in?
+
+Objects normally go on the heap; the stack only holds method frames, local primitives and references to those objects. Escape analysis lets the JIT prove an object never leaves a method, and then it can scalar-replace it - keep the fields in registers or on the stack and skip heap allocation entirely. So 'objects on heap' is the default, not a hard rule.
+
+### Walk through what happens from .java source to execution. How does JIT compilation interact with the interpreter, and what do the tiered compilation levels mean?
+
+javac compiles source to bytecode. The JVM starts by interpreting it and profiles which methods are hot. Warm methods get compiled by the C1 compiler quickly, the hottest get recompiled by C2 with aggressive optimizations like inlining. If a C2 assumption breaks, it deoptimizes back to the interpreter.
+
+### Compare G1, ZGC, and Shenandoah. What trade-offs would make you pick one for a latency-sensitive service?
+
+G1 is the default: it splits the heap into regions and aims for a pause target, good general-purpose choice. ZGC and Shenandoah do concurrent compaction, so pauses stay sub-millisecond even on huge heaps - that is what you pick for a latency-sensitive service. The cost is extra CPU overhead and memory barriers, so throughput can dip slightly.
+
+### A service shows p99 latency spikes every few minutes while throughput stays fine. How do you diagnose it, and what would GC and safepoint logs tell you?
+
+Regular p99 spikes with flat throughput usually mean GC pauses or safepoint stops. Turn on GC and safepoint logging, check pause durations and time-to-safepoint - a slow-to-reach safepoint makes every stop longer. Also check for scheduled jobs like cache rebuilds firing on the same interval. Fixes: reduce allocation rate, tune heap and region sizes, or move to ZGC.
+
+### What is the happens-before relationship, and why is a write to a non-volatile field not guaranteed to become visible to another thread even "eventually"?
+
+The happens-before relationship is the JMM's promise that one action's memory effects are visible to another. Volatile writes, locks and safe publication create that edge. Without it, the CPU and JIT can reorder and cache freely, so a non-volatile write may sit in one core's cache and another thread may simply never see it. 'Eventually' is not guaranteed by the spec.
+
+### When would you choose virtual threads over CompletableFuture-based async code, and in what situations do virtual threads actually hurt?
+
+Virtual threads are cheap to block: thousands can wait on IO while a handful of carrier threads run them. They shine for synchronous-style code doing JDBC or HTTP calls. CompletableFuture still wins for structured CPU fan-out or existing reactive pipelines. Virtual threads hurt when the work is CPU-bound (no gain) or when long synchronized blocks pin the carrier thread.
+
+### Compare synchronized, ReentrantLock, and StampedLock. Give a workload where each one wins.
+
+synchronized is the simple default: JVM-managed, fair enough for short critical sections. ReentrantLock adds tryLock with timeout, interruptible waits and multiple condition variables - reach for it when you need lock timeouts to avoid deadlock. StampedLock adds optimistic reads, which win in read-mostly data like a config cache that changes once a minute.
+
+### How do deadlocks happen in real systems, and how do you detect and diagnose one in production?
+
+Deadlocks are lock-ordering cycles: thread A holds lock 1 and wants 2, thread B holds 2 and wants 1. In production you detect them with thread dumps (jstack shows the cycle) or ThreadMXBean.findDeadlockedThreads. Prevention is simpler than cure: always take locks in one global order, use tryLock with timeouts, and keep critical sections tiny.
+
+### How does generics type erasure work, and what problems does it create: bridge methods, heap pollution, and the inability to create generic arrays?
+
+Type erasure means generics exist only at compile time: List&lt;String&gt; becomes a plain List at runtime and the compiler inserts casts. Bridge methods keep overriding working after erasure. Heap pollution happens when raw types or generic varargs let a wrong-typed object into a parameterized container. You cannot create a generic array because the runtime has no type information to enforce.
+
+### How do you design an exception hierarchy for a large service? What is the real cost of using exceptions for control flow?
+
+Keep one small unchecked base exception per module, with specific subclasses per failure kind, and translate library exceptions at the boundary so callers never see SQLException from your service API. Using exceptions for control flow is slow because capturing the stack trace is expensive, and it hides the real logic from the next reader.
+
+### How does Stream laziness and short-circuiting work, and when does parallelStream backfire badly?
+
+Intermediate stream operations are lazy: nothing executes until a terminal operation runs, and short-circuiting terminals like findFirst stop the pipeline early. parallelStream splits work onto the shared ForkJoinPool, which backfires for small lists, IO-bound work, or when it starves other code that shares that same pool.
+
+### How does the Java Memory Model treat final fields differently from ordinary fields, and why does that matter for safe publication?
+
+The JMM gives final fields special treatment: if an object is safely published, every thread is guaranteed to see its final fields at least as they were at construction. Ordinary fields get no such promise, so without safe publication another thread can see a half-built object. This is why final fields are the backbone of safe immutable designs.
+
+### Old Gen grows steadily and full GCs keep increasing while traffic is flat. Walk me through how you find the memory leak.
+
+Watch the live set in GC logs: if old gen keeps growing after full GCs, something is being retained. Take two heap dumps a few hours apart and compare the dominator trees - the leak shows up as a growing retained subtree. Usual suspects: unbounded static maps or caches, listeners never deregistered, unclosed resources, classloader leaks.
+
+## Scenario drills
+
+### Your API's p99 latency jumped overnight with no deploy. Walk me through it.
+
+Check the obvious first: GC logs for longer or more frequent pauses, thread pool saturation, slow downstream calls in traces. If GC is clean, look at a slow query that appeared with data growth - pull an EXPLAIN plan. Scenario questions like this test that you measure before you tune.
+
+### A batch job is fast for the first million records, then slows to a crawl.
+
+Classic leak or pressure pattern: old gen fills up, GCs get longer and more frequent, throughput collapses. Confirm with GC logs, then heap-dump and look at what is retained per record - usually something accumulating in a collection that was meant to be per-batch. Fix the lifecycle, not the heap size.

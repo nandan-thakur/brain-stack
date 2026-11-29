@@ -1,0 +1,87 @@
+---
+title: REST APIs
+sidebar:
+  order: 4
+---
+import Mermaid from '../../../components/Mermaid.astro';
+
+API questions test judgment, not definitions. Anyone can say what REST stands for; a senior answer explains idempotency with a payment example, picks status codes precisely, and knows why offset pagination lies on a moving dataset.
+
+## Core ideas
+
+1. REST is a discipline: resources, uniform semantics, statelessness - not 'JSON over HTTP'.
+2. Idempotency is what makes retries safe; design it before you need it.
+3. Status codes are a contract: 400, 409, 422 and 202 all say different things.
+4. Versioning is a migration strategy more than a URL style.
+5. Error bodies are part of the API - RFC 7807 gives you a shape for free.
+
+<Mermaid code={`sequenceDiagram
+    participant C as Client
+    participant A as API
+    participant D as DB
+    C->>A: POST /payments, Idempotency-Key K1
+    A->>D: seen K1?
+    D-->>A: no
+    A->>D: insert payment
+    A-->>C: 201 + payment
+    Note over C: timeout - client retries
+    C->>A: POST /payments, Idempotency-Key K1
+    A->>D: seen K1?
+    D-->>A: yes - return stored response
+    A-->>C: 201 + same payment`} />
+
+## Q&A
+
+### What makes an API genuinely RESTful rather than "HTTP with JSON"? Where does your own API design sit on the Richardson maturity model, and why?
+
+REST is a discipline: resources with URIs, uniform HTTP semantics, statelessness, cacheability - not just 'JSON over HTTP'. The Richardson maturity model grades this from level 0 (one endpoint, POST everything) to level 3 (hypermedia). Most real APIs sit at level 2, and saying where yours sits and why shows trade-off thinking, not a badge.
+
+### How do you design idempotent APIs? Make a POST that creates a payment safe to retry: what does the idempotency-key flow look like end to end?
+
+The client generates an idempotency key per logical operation and sends it as a header. On first success the server stores the key with the response; a retry with the same key returns the stored response instead of charging again. A unique constraint on the key makes a racing duplicate insert fail safely and return the original result.
+
+### PUT vs PATCH: what are the exact semantics, and where does PATCH become risky in practice?
+
+PUT replaces the whole resource: the client sends the full representation, and it is naturally idempotent. PATCH applies a partial change - convenient, but patch formats vary, ordering can matter, and retried non-idempotent patches can double-apply. Prefer PUT for full updates and design any patch operation around idempotency.
+
+### How do you version an API: URL path, header, or content negotiation? What are the migration trade-offs of each?
+
+Path versioning (v1, v2) is explicit and easy to route, cache and document. Header or content-negotiation versioning keeps URLs clean but is harder to test and discover. The real cost either way is migration: how long two versions run side by side, how you deprecate, and how clients learn about the change.
+
+### When do you return 409 vs 422 vs 400, when 202, and why does returning 200 with an error body break clients?
+
+400 means the request is malformed; 422 means it parsed but failed validation rules; 409 means it conflicts with current state, like a duplicate or version clash. 202 means accepted for async processing - the client must poll or listen for the outcome. Returning 200 with an error body breaks everything that trusts status codes, including caches and load balancers.
+
+### Offset vs cursor pagination: why does offset pagination give wrong results on a dataset that is being written to, and how does a cursor fix it?
+
+Offset pagination says 'rows 1000 to 1010', but inserts or deletes ahead of that window shift everything: clients see duplicates or silently miss rows. A cursor paginates on a stable key, 'everything after id 8742', so writes before the cursor never disturb the pages after it.
+
+### How do you secure a public API beyond authentication: rate limiting, scopes, and how do you prevent broken object-level authorization (IDOR)?
+
+Authentication proves who the caller is; it does nothing about abuse or overreach. Rate limiting stops one client from exhausting capacity, scopes bound what a token may do, and every request needs object-level authorization - checking this user may touch that resource. Skipping that check is exactly what IDOR exploits.
+
+### How do you evolve a response schema without breaking existing clients? Which changes are additive and which are breaking?
+
+Additive changes are safe: new optional fields, new endpoints, new enum values handled gracefully. Removing or renaming fields, changing types, or tightening validation breaks clients. Publish a compatibility policy, version when you truly must break, and never recycle a field name with a new meaning.
+
+### An endpoint times out at the client but completes on the server, and the client retries. How do you prevent double processing?
+
+This is the classic retry double-processing trap. Pair a client-generated idempotency key with server-side dedup storage so the retry returns the original result, and make the handler itself idempotent where possible - upsert on a natural key instead of a blind insert. Sensible timeouts and retry budgets limit how often it happens.
+
+### What belongs in a good error response contract, and how do RFC 7807 problem details help?
+
+A good error contract has a stable machine-readable code, a human message, and enough context to act on. RFC 7807 problem details standardize this with type, title, status and detail fields, so clients handle errors uniformly instead of parsing your prose.
+
+### When is HATEOAS actually worth the complexity?
+
+Honestly, rarely. HATEOAS pays off when clients are generic agents genuinely driven by server-provided links - some payment and banking flows work this way. For a typical mobile app or SPA that already knows its flows, the link machinery is complexity without payoff, and saying so in an interview is a strength, not a gap.
+
+## Scenario drills
+
+### Your public API is suddenly hammered by one client and everyone else is timing out. Walk me through your answer.
+
+Per-key rate limiting at the gateway with 429 and Retry-After, a bulkhead so one tenant cannot consume all capacity, and alerting on per-client traffic. Point out that authentication does not stop this - an authenticated client can still be buggy or abusive.
+
+### A partner says your API 'changed' and broke their integration, but you only added a field.
+
+Adding a field should be safe, so dig: strict parsers and schema-validating clients fail on unknown fields. The lesson: additive changes are only safe against tolerant readers, so publish a compatibility policy and version when clients cannot be tolerant.

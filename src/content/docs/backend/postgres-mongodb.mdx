@@ -1,0 +1,81 @@
+---
+title: Postgres and MongoDB
+sidebar:
+  order: 8
+---
+import Mermaid from '../../../components/Mermaid.astro';
+
+Database interviews are about reading evidence: query plans, lock behavior, and how your model ages under real data. B-trees, MVCC and isolation levels are the Postgres core; document modeling and write concerns are the MongoDB core.
+
+## Core ideas
+
+1. A B-tree keeps data sorted for fast equality and range scans - but the planner may still skip it.
+2. EXPLAIN ANALYZE shows what the planner actually did; learn to read row estimates versus reality.
+3. MVCC gives readers and writers no blocking, at the cost of dead tuples and vacuum.
+4. Serializable isolation can abort your transaction; your code must be ready to retry.
+5. Model documents around access patterns: embed what you read together, reference what grows unbounded.
+
+<Mermaid code={`flowchart TD
+    R["root"] --> A["internal<br/>1 - 50"]
+    R --> B["internal<br/>51 - 100"]
+    A --> L1["leaf: 1..25<br/>(row pointers)"]
+    A --> L2["leaf: 26..50<br/>(row pointers)"]
+    B --> L3["leaf: 51..75"]
+    B --> L4["leaf: 76..100"]
+    L1 --- L2 --- L3 --- L4`} />
+
+## Q&A
+
+### How do B-tree indexes work, and why can an index exist yet never be used by the planner?
+
+A B-tree index keeps keys sorted in a balanced tree, so equality and range lookups walk a few pages. The planner can still skip it: for a small table, a low-selectivity predicate, a function or type mismatch on the column, or when stale statistics make the scan look cheaper than it is. EXPLAIN tells you which one happened.
+
+### How do you read an EXPLAIN ANALYZE plan, and what tells you a query needs an index versus a rewrite?
+
+Read it inside out: find the most expensive node, compare estimated rows to actual rows - a big gap means stale statistics or a bad row-count assumption. Sequential scans on large tables with a selective filter mean a missing index; nested loops over millions of rows mean the planner expected few rows. Fix estimates first, indexes second, and rewrite the query only when both are right.
+
+### What is MVCC in Postgres, how does it cause table bloat, and what would you tune in autovacuum?
+
+MVCC means writers never block readers: every transaction sees a snapshot, and updates create new row versions. Old versions pile up as dead tuples, which is table bloat. Autovacuum reclaims them; tune it when bloat outruns the defaults - lower the scale factor on hot tables, give it more workers and memory, and watch long transactions that pin old versions.
+
+### What anomalies does read committed still allow, how does serializable snapshot isolation work, and why must your code be ready to retry?
+
+Read committed sees each statement's fresh snapshot, so non-repeatable reads and write skew still happen - two transactions can each read a state, act on it, and together violate an invariant. Serializable detects these conflicts and aborts one transaction with a serialization error, which is why your code must retry: correctness there is enforced by failing, not locking.
+
+### Row locks vs SELECT FOR UPDATE vs advisory locks: when do you use each?
+
+Plain row locks come free with UPDATE and DELETE. SELECT FOR UPDATE locks rows you have read but not yet written, for read-modify-write flows like reserving inventory. Advisory locks are app-level tokens in the database, perfect for 'only one worker runs this job' across instances. Choose by what you are protecting: rows you will write, rows you have read, or logic with no row at all.
+
+### Given a query with an equality filter, a range filter, and a sort, how do you order the columns in a composite index, and why?
+
+Equality columns first, in any order, then the range column, then the sort column. Equality narrows to a contiguous slice of the index; the range predicate can then be scanned within that slice, and the sort column keeps the result ordered so the planner skips a sort step. Reordering wastes the index: a range column before an equality column breaks the scan prefix.
+
+### When does MongoDB beat Postgres and vice versa? How do you think about document modeling versus normalization?
+
+MongoDB wins when data is naturally document-shaped, access patterns are known and read-heavy, or the schema genuinely varies - catalog and event data are the classics. Postgres wins when relations and integrity matter, queries are unpredictable, or you need strong joins and transactions. The honest answer: Postgres with JSONB covers most 'document' needs, so Mongo has to earn its place.
+
+### Embedding vs referencing in MongoDB: how do document size limits and the working set drive that decision?
+
+Embed data you always read together and that stays small - an order with its few status entries. Reference when the child grows unbounded or is read independently, because documents have a 16 MB limit and a bloated working set pushes hot data out of memory. Model for the query, not the entity.
+
+### How do MongoDB replica set elections and write concerns work, and what does w:majority actually guarantee?
+
+Replica set members elect a primary; a write concern says how many members must confirm. w:majority means the write is on a majority of voting members, so it survives a failover - a newly elected primary is guaranteed to have it. Weaker concerns acknowledge faster but can be rolled back if the primary dies before replicating.
+
+### A query is fast in staging but slow in production on the same schema. Walk through your diagnosis step by step.
+
+Same schema, different data: production is bigger, distribution is skewed, or statistics are stale. Compare EXPLAIN ANALYZE on both sides - usually production picks a different plan because the row estimates differ. Refresh statistics, then look at whether the index exists in both places and whether the query's assumptions broke at production scale.
+
+### How do you run a zero-downtime migration on a large, hot table: backfill strategy, dual writes, batched updates?
+
+Add the new column nullable, deploy code that dual-writes old and new, backfill in small throttled batches, then read from the new column and finally drop the old one. Each step is safe to roll back and never locks the hot table for long. The pattern - expand, migrate, contract - matters more than the exact tools.
+
+## Scenario drills
+
+### A dashboard query that ran in 200ms now takes 30 seconds, with no deploy. Walk me through it.
+
+Data grew or skewed and the plan flipped. Run EXPLAIN ANALYZE: stale statistics, a seq scan replacing an index scan, or an index that no longer fits the filter order. Refresh stats, add or fix the composite index, and check whether a recent data import changed the distribution.
+
+### You need daily unique-active-user counts on a table of billions of events. What do you propose?
+
+Do not scan the events: maintain a rollup - a daily aggregate table updated by a batch or stream job, or an approximate structure like HyperLogLog if a small error is fine. The point is to separate the write path from the analytics path instead of fighting the table size with indexes.

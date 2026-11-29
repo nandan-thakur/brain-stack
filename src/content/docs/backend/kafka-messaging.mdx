@@ -1,0 +1,84 @@
+---
+title: Kafka and messaging
+sidebar:
+  order: 7
+---
+import Mermaid from '../../../components/Mermaid.astro';
+
+Kafka questions are about guarantees: ordering, delivery, durability. The interviewer wants to hear exactly where each guarantee holds and exactly where it breaks, because every messaging production incident is a guarantee breaking somewhere nobody looked.
+
+## Core ideas
+
+1. Ordering holds only inside one partition; the key chooses the partition.
+2. At-least-once plus an idempotent consumer is the practical standard; exactly-once is narrower than it sounds.
+3. Consumer groups parallelize by partition, so partitions cap your consumer count.
+4. A poison message blocks its partition; retry topics and a DLQ keep the stream moving.
+5. acks=all with min.insync.replicas is durability; unclean leader election trades it away.
+
+<Mermaid code={`flowchart LR
+    P["Producer<br/>key = orderId"] --> B["Broker"]
+    subgraph T["Topic: orders (3 partitions)"]
+        P0["partition 0"]
+        P1["partition 1"]
+        P2["partition 2"]
+    end
+    B --> P0 & P1 & P2
+    P0 --> C1["consumer 1"]
+    P1 --> C2["consumer 2"]
+    P2 --> C3["consumer 3"]`} />
+
+## Q&A
+
+### How does Kafka guarantee ordering, and where does that ordering break: multiple partitions, retries, max.in.flight?
+
+Kafka guarantees order only within a single partition, and the message key decides the partition. Ordering breaks when a key maps to multiple partitions, when retries with max.in.flight greater than one reorder batches, or when a consumer processes batches in parallel and commits out of order. Keep per-entity keys and, if you must retry, cap in-flight requests or accept reordering.
+
+### At-most-once, at-least-once, exactly-once: what does each guarantee actually require, and how do you make an at-least-once consumer effectively idempotent?
+
+At-most-once: commit before processing - a crash loses messages. At-least-once: process then commit - a crash replays them, so the consumer must be idempotent, typically with a dedup key or upsert. Exactly-once chains transactions across consume-process-produce inside Kafka, but it only covers Kafka-to-Kafka flows; the moment you write to a database, you are back to idempotency.
+
+### How do consumer groups and partition assignment work, and what happens to in-flight processing during a rebalance?
+
+A consumer group splits a topic's partitions among its members, so each partition has exactly one reader in the group. During a rebalance, assignment stops and in-flight messages on moved partitions get reprocessed - which is another reason consumers must be idempotent. Cooperative rebalancing shrinks the pause by moving partitions incrementally.
+
+### What causes consumer lag, and how do you scale consumption? Why does adding more consumers than partitions do nothing?
+
+Lag means consumption is slower than production: slow processing, too few partitions, or a rebalance storm. Scale by adding partitions and consumers together - consumers beyond the partition count sit idle, because a partition can only have one reader per group. Also check the slow path itself before adding hardware.
+
+### How do you handle poison messages: retry topics, dead-letter queues? What belongs in a DLQ record?
+
+A poison message fails forever and blocks its partition. Route it after a few attempts to a retry topic with backoff, and finally to a dead-letter queue containing the raw payload, the topic, partition and offset, the exception, and a timestamp - enough to inspect, fix and replay it later without stopping the stream.
+
+### What do acks=all, min.insync.replicas, and unclean leader election trade off against each other?
+
+acks=all means the leader waits for all in-sync replicas before acknowledging - no acknowledged write is lost if a broker dies. min.insync.replicas sets how many must be alive to accept writes, trading availability for durability. Unclean leader election lets an out-of-sync replica become leader, restoring availability but silently losing acknowledged data.
+
+### How do you design event schemas for evolution? Explain Schema Registry compatibility modes and what each protects you from.
+
+Design schemas to evolve: add optional fields, never repurpose old ones. Schema Registry compatibility modes enforce it - backward lets new consumers read old data, forward lets old consumers read new data, full does both. The mode you pick is a promise about which clients survive your change, enforced at publish time instead of in production.
+
+### Kafka vs RabbitMQ vs SQS: what makes you pick one over the others for a given problem?
+
+Kafka is a durable, replayable log: huge throughput, event sourcing, streams, many independent consumers. RabbitMQ is a flexible broker: complex routing, low-latency task queues, per-message acks. SQS is zero-ops managed queueing inside AWS with its at-least-once semantics. Pick by the job: event backbone, work queue, or managed simplicity.
+
+### After a deploy, your consumers reprocess millions of messages. What went wrong, and how do you make sure it never happens again?
+
+Almost always an offset problem: offsets were committed before processing and lost on a bad deploy, or the new version reset to earliest, or the group.id changed so it replayed the topic. Prevent it by committing only after successful processing, never changing group IDs casually, and testing the deploy path - rollouts that keep the group and its committed offsets.
+
+### How do log compaction and time-based retention differ, and when is a compacted topic the right choice?
+
+Time-based retention deletes whole segments after N days - the log is a history. Log compaction keeps only the latest value per key - the log is a changelog. Use a compacted topic for current-state data like profile or config, where new consumers need the latest value of every key without replaying years of updates.
+
+### How do you implement the transactional outbox pattern with Kafka, for example using CDC with Debezium?
+
+Write the business row and an outbox row in one database transaction. Debezium tails the database's transaction log and publishes the outbox rows to Kafka, so a message can never be lost between commit and publish. A relay marks them sent. This kills the classic dual-write gap without needing distributed transactions.
+
+## Scenario drills
+
+### Orders are processed twice after every consumer restart. Diagnose it for me.
+
+The consumer commits offsets before processing, or processing is not idempotent, so the restart replays and re-executes. Fix both: process-then-commit, and make the handler idempotent with a dedup key on the order ID. The interview point is that restarts and rebalances always replay, so idempotency is mandatory, not optional.
+
+### Traffic doubles and lag keeps growing even though you doubled your consumers.
+
+Consumers beyond the partition count are idle - check partitions first. If partitions cap you, repartition the topic and scale consumers with it. Then check per-message processing time: a slow database call inside the loop is often the real bottleneck, and no amount of partitions fixes that.

@@ -1,0 +1,87 @@
+---
+title: Spring Boot
+sidebar:
+  order: 3
+---
+import Mermaid from '../../../components/Mermaid.astro';
+
+Spring questions are really 'do you know what the framework does for you' questions. Auto-configuration, the bean lifecycle, proxies and transactions are the four areas where senior candidates get probed, because that is where production bugs actually live.
+
+## Core ideas
+
+1. Auto-configuration is conditional wiring: beans are registered only when their conditions match.
+2. Every bean passes through a lifecycle; know the right hook for each stage.
+3. Scoped beans inside singletons work through proxies - and proxies are also why self-invocation skips your advice.
+4. @Transactional is a proxy too, with the same blind spots plus propagation and rollback rules.
+5. Configuration is typed and validated with @ConfigurationProperties; @Value is the fallback, not the default.
+
+<Mermaid code={`flowchart LR
+    A["@SpringBootApplication"] --> B["AutoConfiguration.imports"]
+    B --> C{"@ConditionalOnClass /<br/>@ConditionalOnMissingBean"}
+    C -->|match| D["bean registered"]
+    C -->|no match| E["skipped"]
+    D --> F["ConditionEvaluationReport<br/>(debug output)"]`} />
+
+## Q&A
+
+### How does Spring Boot auto-configuration actually work: AutoConfiguration.imports, @ConditionalOnClass, and how do you find out why a bean was or was not created?
+
+Spring Boot loads auto-configuration classes listed in AutoConfiguration.imports, each guarded by conditions like @ConditionalOnClass or @ConditionalOnMissingBean. A bean is created only when its conditions match. To find out why one was or was not created, run with debug=true or read the condition evaluation report from the Actuator conditions endpoint.
+
+### Explain the full bean lifecycle, and name the right hook for custom logic at each stage: BeanPostProcessor, @PostConstruct, InitializingBean, SmartLifecycle.
+
+A bean is instantiated, populated, then passes BeanPostProcessors before and after initialization, with @PostConstruct and InitializingBean in between, and destruction callbacks at shutdown. Pick the hook by stage: BeanPostProcessor for cross-cutting wrapping, @PostConstruct for per-bean setup, SmartLifecycle for things that must start and stop with the context, like consumers.
+
+### How does a request-scoped or session-scoped bean work inside a singleton, and what proxying makes that possible?
+
+A request-scoped bean injected into a singleton is really a scoped proxy. The singleton holds the proxy forever; each call is routed to the real instance for the current request or session. Without the proxy, the singleton would capture one request's bean and leak it to everyone.
+
+### How does Spring AOP work under the hood, JDK dynamic proxies vs CGLIB, and why does self-invocation bypass your aspects?
+
+Spring AOP wraps beans in proxies: JDK dynamic proxies for interfaces, CGLIB subclasses for classes. Advice runs only when a call passes through the proxy. A method calling another method on 'this' bypasses the proxy entirely, so your aspect never fires - that is the famous self-invocation problem.
+
+### How does @Transactional work internally, and which of its classic pitfalls have you hit: self-invocation, non-public methods, rollback rules for checked exceptions?
+
+@Transactional is proxy-based: the proxy opens and commits the transaction around the call. The classic pitfalls follow: self-invocation skips it, non-public methods are not intercepted by default, and checked exceptions do not trigger rollback unless you declare them. Most 'my transaction did not roll back' bugs are one of these three.
+
+### Explain transaction propagation levels. When would you use REQUIRES_NEW, and what does it cost?
+
+Propagation decides what happens when a transactional method calls another. REQUIRED joins the current transaction; REQUIRES_NEW suspends it and starts a fresh, independent one - used for audit logs or notifications that must commit even when the outer transaction rolls back. The cost is a second database connection held at once and no atomicity between the two.
+
+### What does @TransactionalEventListener solve that a plain @EventListener cannot?
+
+A plain @EventListener fires immediately, even if the transaction later rolls back - so you might send an 'order confirmed' email for an order that never committed. @TransactionalEventListener waits and fires only after the transaction actually commits (or on rollback, if you choose), keeping side effects consistent with the database.
+
+### How does Spring Boot resolve conflicting property sources, and where does application-prod.yml sit in the precedence order?
+
+Property sources have a fixed precedence: command-line args beat OS env variables, which beat external config files, which beat the packaged application.yml. Profile-specific files like application-prod.yml outrank their non-profile counterparts when that profile is active. Knowing the order lets you answer 'which value actually won' without guessing.
+
+### @ConfigurationProperties vs @Value: why is constructor binding preferred, and what do relaxed binding and validation buy you?
+
+@ConfigurationProperties binds a whole group of properties to a typed object. Constructor binding makes it immutable and forces every required value to exist at startup; relaxed binding maps DB_URL or db-url to dbUrl automatically; and validation fails fast on a bad value. @Value scatters single stringly-typed properties through the code, with none of that safety.
+
+### How do Actuator and Micrometer work together? What would you expose in production, and what would you lock down?
+
+Actuator exposes operational endpoints; Micrometer is the metrics facade that feeds Prometheus and friends. In production expose health, info and metrics, and lock everything else down - heapdump, env and beans leak secrets and internals. Put the management endpoints behind the network, not just auth.
+
+### Your app starts fine locally but hangs during context refresh in the container. How do you approach the diagnosis?
+
+Local-versus-container hangs during startup usually mean a blocking resource: a database the pod cannot reach, a DNS entry that does not resolve, or a bean doing slow work in initialization. Take a thread dump of the hanging JVM and look at what the main thread is waiting on - it almost always names the culprit directly.
+
+### How does Spring detect circular dependencies, and what design problem does allowing them hide?
+
+Spring detects constructor-injection cycles at startup and fails fast; setter-based cycles it can resolve, and that is the trap - a resolvable cycle hides a design problem, usually a class doing two jobs. Treat circular dependencies as a signal to split responsibilities, not something to silence with @Lazy.
+
+### When do you choose @ControllerAdvice vs HandlerInterceptor vs a servlet filter for a cross-cutting concern?
+
+Match the tool to the layer: a servlet filter for raw request concerns like logging or auth tokens, a HandlerInterceptor for Spring-MVC-level concerns like locale or auth context, and @ControllerAdvice for cross-cutting exception mapping into clean error responses. Most 'where do I put this' questions are answered by which layer owns the concern.
+
+## Scenario drills
+
+### After a Spring Boot upgrade, one of your beans is no longer created. How do you find out why?
+
+Read the condition evaluation report (debug=true or the Actuator conditions endpoint) - it lists every auto-configuration and which condition failed. Upgrades often move a property or tighten a @ConditionalOnProperty, and the report says exactly which one.
+
+### Your @Transactional method silently commits partial data on failure.
+
+Walk the checklist: is the call going through the proxy or is it self-invocation, is the method public, is the thrown exception checked (which does not roll back by default), is the datasource actually transactional. Nine times out of ten it is self-invocation or a swallowed exception.

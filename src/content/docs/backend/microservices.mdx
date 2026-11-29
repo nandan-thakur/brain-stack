@@ -1,0 +1,79 @@
+---
+title: Microservices
+sidebar:
+  order: 5
+---
+import Mermaid from '../../../components/Mermaid.astro';
+
+Microservices interviews are architecture judgment interviews. The questions look like pattern definitions, but what is being tested is whether you understand the failure modes: distributed transactions, cascading failures, and the cost of drawing a boundary in the wrong place.
+
+## Core ideas
+
+1. Boundaries follow business capabilities; a wrong split gives you a distributed monolith, the worst of both worlds.
+2. Sync calls are simple but couple availability; async decouples but adds eventual consistency.
+3. Outbox plus saga is how you keep data consistent without distributed transactions.
+4. Resilience is a budget: timeouts, bounded retries with jitter, circuit breakers, bulkheads.
+5. Observability is not optional - correlation IDs and tracing are how you debug a request across ten services.
+
+<Mermaid code={`flowchart LR
+    A["Order Service"] -->|"1. save order +<br/>outbox row (1 tx)"| DB[(DB)]
+    DB -->|"2. CDC / poller"| B["Kafka"]
+    B --> C["Payment Service"]
+    B --> D["Inventory Service"]
+    C -->|"fails"| E["compensating action:<br/>cancel order"]`} />
+
+## Q&A
+
+### How do you draw service boundaries? What makes a good bounded context, and what is the cost of getting it wrong, a distributed monolith?
+
+Draw boundaries along business capabilities - what a team can own end to end with its own data. A good bounded context changes on its own schedule and talks to others through explicit contracts. Get it wrong and you get a distributed monolith: services that cannot deploy or fail independently, so you pay microservices' costs for none of the benefits.
+
+### Synchronous vs asynchronous inter-service communication: how do you choose, and which failure modes does each add?
+
+Synchronous calls are simple and give immediate answers, but they couple availability: if the downstream is down or slow, so are you. Asynchronous messaging decouples services and absorbs spikes, but adds eventual consistency, ordering and duplicate-delivery problems. Choose sync for queries that need an answer now, async for facts and workflows.
+
+### How do you keep data consistent across services? Walk through the outbox pattern and a saga, step by step.
+
+Two reliable building blocks. Outbox: write the state change and an outbox row in one local transaction, then publish from the outbox to the broker - no dual-write gap. Saga: split the cross-service transaction into local steps, each publishing the next event, with a compensating action for every step so a failure halfway can undo the earlier ones.
+
+### What is the strangler fig pattern, and how would you split a monolith without a big-bang rewrite?
+
+Split it into local transactions coordinated as a saga: each service commits its own step and publishes an event that triggers the next. If a step fails, earlier steps run compensating actions - refund the payment, release the stock. You trade atomicity for availability, and the compensation logic is where the real design work lives.
+
+### How do you handle a business transaction that spans services when two-phase commit is not an option?
+
+The strangler fig grows the new system around the old: put a facade or gateway in front of the monolith, route one capability at a time to a new service, and repeat until nothing is left behind the facade. Each step is small, reversible and delivers value, instead of a multi-year big-bang rewrite that ships once and fails loudly.
+
+### What patterns protect your service from a failing downstream: circuit breaker, bulkhead, timeout budgets, retries with backoff and jitter? How can retries themselves cause a cascading failure?
+
+Timeouts bound how long you wait; retries with exponential backoff and jitter recover from blips without stampeding; a circuit breaker stops calling a failing dependency so it can recover and you fail fast; bulkheads isolate thread pools so one slow dependency cannot starve everything. Retries cause cascading failure when every layer retries: the load multiplies at each level and finishes the victim off.
+
+### One slow dependency is exhausting your thread pool and taking the whole service down. Walk me through the failure and your fix.
+
+This is thread-pool exhaustion: requests to the slow dependency block threads, the pool fills, and healthy endpoints queue behind them and time out too. Fix it with a bulkhead - a separate bounded pool per dependency - plus aggressive timeouts and a circuit breaker, so the slow dependency fails fast in its own corner instead of taking the service down.
+
+### How do you do distributed tracing and correlation IDs, and how do you decide what to sample?
+
+Generate or accept a correlation ID at the edge, propagate it in headers through every call and message, and emit spans to a tracing backend like Jaeger or Tempo. Sampling is the trade-off: 100 percent sampling is expensive at scale, so sample a small percentage of normal traffic but keep all errors and slow traces.
+
+### API gateway vs service mesh: which concerns belong in which layer?
+
+The gateway is the edge for north-south traffic: auth, rate limiting, routing, request shaping for external clients. The mesh handles east-west traffic between services: mTLS, retries, telemetry, traffic shifting for canaries. Putting service-to-service policy in the gateway, or external client concerns in the mesh, is the usual confusion to avoid.
+
+### How do you version service-to-service contracts and run consumer-driven contract tests safely?
+
+Version contracts explicitly - schema registry for events, semantic versioning for APIs - and let consumers define the expectations. Consumer-driven contract tests: each consumer publishes a contract of what it needs, and the provider's build fails if a change breaks it. That catches breaking changes at build time instead of in production.
+
+### When is a monolith the better answer, and how would you argue that against a microservices-first default?
+
+When the domain is small, the team is small, or you do not yet know where the boundaries are. A well-structured modular monolith deploys as one unit, has no network failure modes, and can be split later once the seams are proven by real usage. Arguing this against a microservices-first default shows you optimize for the team and the problem, not fashion.
+
+## Scenario drills
+
+### Your checkout flow spans orders, payments and inventory. Design it for an interviewer.
+
+Saga: order service creates a pending order and emits an event; payment authorizes; inventory reserves; each step emits the next event, with compensations on failure - void the payment, release the stock. Mention the outbox for reliable publishing and that the UI sees explicit pending states, not silent eventual consistency.
+
+### A downstream recommendation service degrades from 50ms to 5 seconds. What happens to your service, and what should have prevented it?
+
+Without protection: threads block, pools exhaust, your service dies with it. With protection: a tight timeout, a small dedicated bulkhead, a circuit breaker that opens, and a degraded fallback - cached or empty recommendations. The interview point: you design for the dependency's failure, not its success.

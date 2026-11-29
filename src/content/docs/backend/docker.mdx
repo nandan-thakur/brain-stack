@@ -1,0 +1,68 @@
+---
+title: Docker
+sidebar:
+  order: 9
+---
+import Mermaid from '../../../components/Mermaid.astro';
+
+Docker questions check whether you understand what a container actually is - not a small VM, but a process with boundaries. Most production container bugs come from that misunderstanding: wrong limits, fat images, and 'works on my machine' networking.
+
+## Core ideas
+
+1. A container is a process isolated by namespaces and limited by cgroups; a VM virtualizes hardware.
+2. Images are layered: instruction order decides both cache hits and final size.
+3. Multi-stage builds ship only the artifact, not the toolchain.
+4. Never run as root; distroless, read-only and healthchecked is the hardened baseline.
+5. Container limits and JVM memory must agree, or the OOM killer decides for you.
+
+<Mermaid code={`flowchart TD
+    A["Dockerfile"] --> B["FROM base image<br/>(read-only layer)"]
+    B --> C["RUN install deps<br/>(layer, cached)"]
+    C --> D["COPY source<br/>(layer)"]
+    D --> E["RUN build<br/>(layer)"]
+    E --> F["final image = stack of layers"]
+    F --> G["container = image +<br/>thin writable layer"]`} />
+
+## Q&A
+
+### What actually isolates a container from the host and from other containers: namespaces and cgroups, versus what a VM gives you?
+
+Namespaces give a container its own view of processes, network, mounts and users; cgroups cap its CPU, memory and IO. A VM virtualizes hardware and boots a whole kernel - heavier and slower to start. A container is just a process on the host kernel with fences around it, which is both its speed and its weaker isolation.
+
+### How do image layers work, and why does the order of instructions in a Dockerfile change both build time and image size?
+
+Each Dockerfile instruction creates a layer, and layers are cached by content. Put what rarely changes first - the base image and dependency installs - and what changes often last, like source code, so builds reuse the cache. Instruction order also affects size: anything installed and later deleted still lives in its layer.
+
+### How do multi-stage builds shrink production images, and what do they leave behind?
+
+Build in a stage with the full toolchain, then copy only the artifact into a minimal runtime stage. The final image has no compiler, no package manager, no build cache - smaller to pull, faster to start, and a smaller attack surface. What gets left behind is exactly everything an attacker or a scanner would have flagged.
+
+### Why should a container not run as root, and what else belongs in a hardened image: distroless base, healthchecks, read-only filesystem?
+
+A root process inside a container that escapes is root-adjacent on the host, so run as a non-root user. Hardening around that: a distroless or minimal base so there is nothing to exploit, a read-only root filesystem so malware cannot persist, dropped capabilities, and healthchecks so orchestrators can restart a wedged container.
+
+### How do you set memory and CPU limits correctly, and what happens when the JVM heap outgrows the container limit?
+
+Give the container a memory limit with headroom above the JVM's maximum heap, because the JVM also needs metaspace, thread stacks and direct buffers. If heap plus overhead outgrows the cgroup limit, the kernel OOM-kills the process with no Java error at all - the classic 'container died, no exception' incident.
+
+### Bridge vs host networking: how do containers on one host reach each other, and what is the overhead?
+
+Bridge networking gives each container a private address behind NAT, so containers on one host reach each other over the bridge by name or IP; publishing a port maps host to container. Host networking skips the translation and shares the host's interfaces - less overhead and no NAT, but no isolation and port collisions.
+
+### A container runs locally but CrashLoopBackOffs in the cluster. What is your debugging order?
+
+Start with the logs: the container usually says why it exited. Then describe the pod for events - failed probes, image pull errors, OOM kills - and check resource limits and environment differences from local, like missing secrets or a config path. CrashLoopBackOff almost always means 'starts then exits', and the exit reason is in one of those two places.
+
+### Where does Docker Compose stop being enough and Kubernetes start earning its complexity?
+
+Compose is enough for one host: dev environments, demos, a small single-server deployment. Kubernetes earns its complexity when you need many hosts, self-healing, rolling deploys, autoscaling and service discovery. The honest trade: you take on a control plane and a learning curve, so adopt it when the operational pain exceeds that cost, not before.
+
+## Scenario drills
+
+### Your container keeps getting killed with no Java exception in the logs. Diagnose it.
+
+That is the OOM killer, not the JVM. Check the pod events for OOMKilled, then reconcile memory: the cgroup limit must cover heap plus metaspace, threads and direct buffers. Fix by raising the limit or capping the heap with -Xmx plus headroom - and mention container-aware JVM settings.
+
+### Your image is 1.2 GB and deploys are slow. What do you do?
+
+Read the layers: a fat base image, build tools left in, and dependencies reinstalled every build. Move to a multi-stage build with a slim or distroless runtime, order the Dockerfile so dependency layers cache, and clean package caches in the same RUN that creates them. Smaller image, faster pulls, faster rollouts.

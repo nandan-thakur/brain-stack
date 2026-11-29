@@ -1,0 +1,65 @@
+---
+title: Load balancing and scaling
+sidebar:
+  order: 10
+---
+import Mermaid from '../../../components/Mermaid.astro';
+
+Scaling questions are about where state lives and how traffic flows. If you can explain L4 versus L7, why sticky sessions are a smell, and how a zero-downtime deploy works, you can reason about almost any production architecture an interviewer sketches.
+
+## Core ideas
+
+1. L4 balances connections blindly; L7 sees HTTP and can route on it.
+2. Consistent hashing keeps keys on the same node as the pool changes - that is why caches use it.
+3. Health checks must check liveness, not deep dependencies, or one outage empties your fleet.
+4. Sticky state does not scale: move sessions out of the server.
+5. Zero-downtime deploys are a traffic-shift problem: drain, shift, verify, repeat.
+
+<Mermaid code={`flowchart LR
+    C["clients"] --> LB["load balancer"]
+    LB -->|"health-checked,<br/>weighted"| A["instance 1"]
+    LB --> B["instance 2"]
+    LB --> C2["instance 3"]
+    A --> D[(shared state:<br/>DB / cache)]
+    B --> D
+    C2 --> D`} />
+
+## Q&A
+
+### Layer 4 vs layer 7 load balancing: what can each one see, and what does that visibility enable?
+
+L4 balances at the connection level - it sees IPs and ports, so it is fast and protocol-agnostic but blind. L7 terminates HTTP, so it can route on paths, headers and cookies, and do auth or TLS at the edge. Pick L4 for raw throughput and pass-through; L7 when routing decisions need to see the request.
+
+### Round robin vs least connections vs consistent hashing: when does each win, and why does consistent hashing matter for caches and sticky sessions?
+
+Round robin spreads evenly when instances are equal; least connections wins when request cost varies, because it follows real load. Consistent hashing maps a key to a node and keeps that mapping stable as nodes join or leave - exactly what caches and sticky sessions need, so a scaling event does not invalidate every key at once.
+
+### How do health checks work, and what makes a deep health check dangerous, for example cascading instance removal during a downstream outage?
+
+A health check decides who gets traffic. A shallow check asks 'is the process up'. A deep check queries the database and dependencies - and that is dangerous: when a shared dependency fails, every instance fails its deep check at once, the balancer pulls the whole fleet, and a partial outage becomes total. Check liveness; report dependency health separately.
+
+### How do you handle session stickiness, and why is sticky state a scaling smell in the first place?
+
+Stickiness pins a user to one instance, usually via a cookie. It works until it does not: hot spots, painful deploys, and lost state on every restart - because the state lives in the wrong place. Move sessions to Redis or the client, and any instance can serve any request, which is what makes scaling and rolling deploys boring.
+
+### How do you ship a zero-downtime deploy behind a load balancer: rolling, blue-green, canary, and how do connection draining and readiness probes fit in?
+
+Shift traffic, never flip it. Rolling: replace instances a few at a time behind the balancer. Blue-green: build a full second environment and switch the router. Canary: send a small percentage to the new version and watch metrics before ramping. In all three, readiness probes gate new traffic and connection draining lets old instances finish in-flight requests.
+
+### One backend instance receives three times the traffic of the others. What are the likely causes?
+
+Uneven traffic usually means stickiness or hashing doing its job too well: a few heavy clients pinned to one instance, or a consistent-hash ring with too few virtual nodes. Check connection counts per instance and long-lived connections, which round robin never rebalances. Fix by rebalancing connections or improving the hash spread.
+
+### How do you decide between vertical and horizontal scaling for a stateful service, and what breaks first?
+
+Vertical scaling buys time - bigger boxes, no code change - but hits a ceiling and a single point of failure. Horizontal scaling adds instances, which works until the stateful parts break: the database, local caches, sessions, and coordination. For a stateful service the real answer is usually: scale the stateless tier horizontally and engineer the data tier separately.
+
+## Scenario drills
+
+### Design the deploy of a payment service with zero downtime. What does the interviewer want to hear?
+
+Rolling or canary behind the load balancer, readiness gating, connection draining, and a backward-compatible schema so old and new code coexist on the same database. Watch error rates and latency at each step and roll back by shifting traffic back. The key phrase: deploys are safe because traffic moves gradually and both versions can run together.
+
+### Your cache fleet doubles overnight for a launch and hit ratio collapses. Why?
+
+Plain modulo hashing remapped almost every key when the node count changed. Consistent hashing moves only a fraction of keys per node change, so the hit ratio survives scaling. Warm the new nodes and keep virtual nodes high enough for an even spread.
